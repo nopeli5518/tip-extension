@@ -15,12 +15,12 @@ export default defineContentScript({
         const botStatus = {
             initialized: false,
             numberTipEnabled: true,   // the default game: a bare number in chat tips that amount
-            maxTip: -1,
-            limit: -1,
-            rateLimit: -1,        // max tokens per rolling 60s window, -1 = no limit
+            maxTip: 0,
+            limit: 0,
+            rateLimit: 0,        // max tokens per rolling 60s window, -1 = no limit
             recentTips: [],       // { time, amount } records for the rolling window
             random: {
-                allow: true,
+                enabled: false,
                 min: 1,
                 max: 100
             },
@@ -33,13 +33,14 @@ export default defineContentScript({
             regexTip: {
                 enabled: false,    // OFF by default; tip per regex match on each broadcaster message
                 pattern: '',       // regex source: '.' = per character, 'a' = per letter a, etc.
-                perMatch: 1        // tokens per match
+                perMatch: 1,       // legacy field
+                rules: []
             },
             currentlyTipped: 0,
             repeatInterval: null,
             buy: {
                 enabled: false,      // master safety switch; buying is OFF by default
-                limit: -1,           // max tokens the bot may BUY cumulatively, -1 = no limit
+                limit: 0,           // max tokens the bot may BUY cumulatively, -1 = no limit
                 minPackage: -1,      // ignore packages smaller than this, -1 = no bound
                 maxPackage: -1       // ignore packages larger than this, -1 = no bound
             },
@@ -718,7 +719,7 @@ export default defineContentScript({
         
         
         function tip(username, tip_amount) {
-            $.post("https://chaturbate.com/tipping/send_tip/" + username + "/", {
+            return $.post("https://chaturbate.com/tipping/send_tip/" + username + "/", {
                 'csrfmiddlewaretoken': $.cookie('csrftoken'),
                 tip_amount: tip_amount
             });
@@ -928,9 +929,9 @@ export default defineContentScript({
             }
         }
         
-        async function simulateTyping(text, delay = 100) {
+        async function simulateTyping(text, delay = 100, input = null) {
             return new Promise((resolve, reject) => {
-                const chatInput = document.querySelector('.theatermodeInputFieldPm');
+                const chatInput = input || document.querySelector('.theatermodeInputFieldPm');
         
                 if (!chatInput) {
                     console.error('Chat input not found!');
@@ -1103,44 +1104,13 @@ export default defineContentScript({
         }
         
         // ---------------------------------------------------------------------------
-        // Settings persistence (localStorage)
+        // Settings persistence bridge (extension-owned storage)
         // ---------------------------------------------------------------------------
-        const SETTINGS_KEY = 'tipBotSettings';
-        
-        function saveSettings() {
-            try {
-                localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-                    numberTipEnabled: botStatus.numberTipEnabled,
-                    maxTip: botStatus.maxTip,
-                    limit: botStatus.limit,
-                    rateLimit: botStatus.rateLimit,
-                    random: botStatus.random,
-                    guessGame: botStatus.guessGame,
-                    regexTip: botStatus.regexTip,
-                    buy: botStatus.buy
-                }));
-            } catch (e) {
-                console.warn('Could not save settings:', e);
-            }
-        }
-        
-        function loadSettings() {
-            try {
-                const raw = localStorage.getItem(SETTINGS_KEY);
-                if (!raw) return;
-                const s = JSON.parse(raw);
-                if (typeof s.numberTipEnabled === 'boolean') botStatus.numberTipEnabled = s.numberTipEnabled;
-                if (typeof s.maxTip === 'number') botStatus.maxTip = s.maxTip;
-                if (typeof s.limit === 'number') botStatus.limit = s.limit;
-                if (typeof s.rateLimit === 'number') botStatus.rateLimit = s.rateLimit;
-                if (s.random && typeof s.random === 'object') botStatus.random = s.random;
-                if (s.guessGame && typeof s.guessGame === 'object') botStatus.guessGame = {...botStatus.guessGame, ...s.guessGame};
-                if (s.regexTip && typeof s.regexTip === 'object') botStatus.regexTip = {...botStatus.regexTip, ...s.regexTip};
-                if (s.buy && typeof s.buy === 'object') botStatus.buy = {...botStatus.buy, ...s.buy};
-            } catch (e) {
-                console.warn('Could not load settings:', e);
-            }
-        }
+        // Settings are owned by the isolated extension content script.
+        let settingsReady = false;
+        let settingsError = false;
+        // The legacy commands are inactive in the PM preview.
+        function saveSettings() {}
         
         // ---------------------------------------------------------------------------
         // Spending tracker (token-stats API)
@@ -1260,13 +1230,15 @@ export default defineContentScript({
         // React panel bridge
         // ---------------------------------------------------------------------------
         function limitValue(value) {
-            const n = parseInt(value, 10);
-            return (!Number.isFinite(n) || n <= 0) ? -1 : n;
+            const n = Number(value);
+            return /^-?\d+$/.test(String(value).trim()) && Number.isSafeInteger(n) && n >= -1 ? n : 0;
         }
         
         function plainStatus() {
             return {
+                settingsReady, settingsError,
                 settings: {
+                    confirmTips: botStatus.confirmTips !== false,
                     numberTipEnabled: botStatus.numberTipEnabled,
                     maxTip: botStatus.maxTip,
                     limit: botStatus.limit,
@@ -1295,7 +1267,11 @@ export default defineContentScript({
             }
         }
         
-        function applyPanelSettings(settings) {
+        function applyPanelSettings(settings, hydrate = false) {
+            const before = botStatus.confirmTips !== false;
+            botStatus.confirmTips = hydrate ? true : settings.confirmTips !== false ||
+                (before && !confirm('Allow automatic PM tips in this room until reload? Matching messages can spend tokens without asking, including messages redisplayed by the site. Check your limits first.'));
+            if (before !== botStatus.confirmTips) botStatus.showMode?.();
             const previousGuessEnabled = !!(botStatus.guessGame && botStatus.guessGame.enabled);
             const previousGuessTarget = parseInt(botStatus.guessGame && botStatus.guessGame.target, 10) || 0;
             const nextGuessTarget = parseInt(settings.guessGame && settings.guessGame.target, 10) || 0;
@@ -1320,7 +1296,8 @@ export default defineContentScript({
             botStatus.regexTip = {
                 enabled: !!(settings.regexTip && settings.regexTip.enabled),
                 pattern: String((settings.regexTip && settings.regexTip.pattern) || '').trim(),
-                perMatch: parseInt(settings.regexTip && settings.regexTip.perMatch, 10) || 0
+                perMatch: parseInt(settings.regexTip && settings.regexTip.perMatch, 10) || 0,
+                rules: Array.isArray(settings.regexTip?.rules) ? settings.regexTip.rules : []
             };
             botStatus.buy = {
                 enabled: !!(settings.buy && settings.buy.enabled),
@@ -1328,7 +1305,8 @@ export default defineContentScript({
                 minPackage: limitValue(settings.buy && settings.buy.minPackage),
                 maxPackage: limitValue(settings.buy && settings.buy.maxPackage)
             };
-            saveSettings();
+            settingsReady = true;
+            settingsError = false;
             dispatchState();
         }
         
@@ -1336,8 +1314,16 @@ export default defineContentScript({
             window.addEventListener('message', (event) => {
                 if (event.source !== window || !event.data || event.data.source !== 'tip-bot-ui') return;
         
-                if (event.data.type === 'settings:update') {
+                if (event.data.type === 'settings:hydrate') {
+                    applyPanelSettings(event.data.payload || {}, true);
+                }
+                if (event.data.type === 'settings:update' && settingsReady) {
                     applyPanelSettings(event.data.payload || {});
+                }
+                if (event.data.type === 'settings:error') {
+                    settingsReady = false;
+                    settingsError = true;
+                    dispatchState();
                 }
         
                 if (event.data.type === 'repeat:stop') {
@@ -1359,24 +1345,107 @@ export default defineContentScript({
             });
         }
         
-        // As a content-script-injected page script we may run before Chaturbate has
-        // rendered its chat UI. Wait for the required elements to exist before starting.
-        // (In the original console-pasted version these were already present.)
-        loadSettings();
+        // Start the preview PM listener only; do not activate the legacy chat command observer.
         loadSpendingCache();
         setupBridge();
+        const requestSettings = () => window.postMessage({source: 'tip-bot-page', type: 'settings:request'}, '*');
+        requestSettings();
         dispatchState();
-        setInterval(dispatchState, 1000);
-        (function waitForChat() {
-            chatDiv = document.querySelector('div.msg-list-wrapper-split:nth-child(2) > div:nth-child(2)');
-            pmChatContainer = document.querySelector('#ChatTabContainer > div:nth-child(2) > div:nth-child(2)');
-        
-            if (chatDiv && pmChatContainer) {
-                initBot();
-                return;
-            }
-            setTimeout(waitForChat, 1000);
+        setInterval(() => {
+            if (!settingsReady && !settingsError) requestSettings();
+            dispatchState();
+        }, 1000);
+        (function monitor() {
+ const badge=document.createElement('div');
+ badge.style.cssText='position:fixed;bottom:12px;left:12px;background:#102b40;color:white;padding:8px 14px;border-radius:8px;font:16px system-ui;z-index:2147483646;pointer-events:none';
+ document.body.append(badge);
+ let lastStatus='Open room PM';function status(msg=lastStatus){lastStatus=msg;const label='TipBot 1.2.9 · '+(settingsError?'Settings error · blocked':!settingsReady?'Loading settings · blocked':msg)+' · '+(botStatus.confirmTips===false?'Confirmations off':'Confirmations on');if(badge.textContent!==label)badge.textContent=label}
+ botStatus.showMode=()=>{badge.style.background=botStatus.confirmTips===false?'#992809':'#102b40';status()};
+ const seen=new WeakSet();
+ let list,observer,readyAt,busy=false;
+ function active(){
+  if(document.hidden||location.pathname.split('/')[1]!==broadcasterUsername||!/^\w+$/.test(broadcasterUsername))return null;
+  const panels=[...document.querySelectorAll('.PmMessagingTabContents [data-testid="message-list-id-'+broadcasterUsername+'"]')].filter(el=>el.offsetWidth&&el.offsetHeight&&getComputedStyle(el).visibility==='visible');
+  return panels.length===1?panels[0].querySelector('[data-testid="virtual-list"]'):null
+ }
+ function candidate(row){
+  if(seen.has(row))return;
+
+  if(!settingsReady||settingsError||busy||Date.now()<readyAt||active()!==list||!row.offsetHeight||row.querySelector('.message-row-notice,.outgoing,[data-own="true"]'))return;
+  const body=row.querySelector('[data-testid="received-message"] [data-testid="message-contents"]');
+  if(!body||!body.innerText.trim())return;
+  seen.add(row);
+  const value=body.innerText.trim().replace(/\u00a0/g," ");
+  const randomTip=/^tip[ \t]+random$/i.test(value);
+  const regexTip=!randomTip&&!/^[1-9]\d*$/.test(value);
+  // Guess game: while it is on, a number PM is a guess, not a number tip (as in 1.2.0).
+  // Unlike 1.2.0, guess-game tips stay within the limits and need confirmation.
+  const guessMode=!randomTip&&!regexTip&&botStatus.guessGame?.enabled===true;
+  let guessLabel=null, guessAmount=null;
+  if(guessMode){
+   const game=botStatus.guessGame, guess=Number(value), target=parseInt(game.target,10);
+   if(!Number.isSafeInteger(target)||target<1){status('Guess game on · set a target · nothing sent');return}
+   game.guesses=(parseInt(game.guesses,10)||0)+1;dispatchState();
+   const n=game.guesses;
+   if(guess===target){resetGuessGame();dispatchState();guessAmount=guess*2;guessLabel='Guess game: exact guess (double)'}
+   else if(n<3){
+    const hint=nextGuessHint(guess<target?'up':'lower');
+    const scope=list.closest('.PmMessagingTabContents');
+    let input=scope?.querySelector('.theatermodeInputFieldPm');
+    if(!input){const all=document.querySelectorAll('.theatermodeInputFieldPm');if(all.length===1)input=all[0]}
+    if(!input||active()!==list||!row.isConnected){status('Guess '+n+'/3 · PM box not found · no hint sent');return}
+    busy=true;
+    simulateTyping(hint,1,input).then(()=>status('Guess '+n+'/3 · replied "'+hint+'"')).catch(()=>status('Guess '+n+'/3 · could not send hint')).finally(()=>busy=false);
+    return;
+   }
+   else{
+    resetGuessGame();dispatchState();
+    if(guess>target){status('Guess 3/3 above target · nothing sent · new game');return}
+    guessAmount=guess;guessLabel='Guess game: 3rd guess';
+   }
+  }
+  function firstRule(){if(!botStatus.regexTip?.enabled)return null;for(const rule of botStatus.regexTip.rules||[]){if(!rule.enabled||!rule.pattern||!Number.isSafeInteger(rule.perMatch)||rule.perMatch<1)continue;try{let count=0;for(const match of value.matchAll(new RegExp(rule.pattern,rule.ignoreCase?'gi':'g')))if(match[0].length)count++;if(count)return {rule,count}}catch{}}return null}
+  const matched=regexTip?firstRule():null;
+  const enabled=()=>guessMode?botStatus.guessGame?.enabled===true:regexTip?!!matched&&JSON.stringify(firstRule())===JSON.stringify(matched):randomTip?botStatus.random?.enabled===true:botStatus.numberTipEnabled;
+  if(!enabled()){status(regexTip?'PM seen · no enabled regex match':randomTip?'Random tips off':'Number tips off');return}
+  let amount=Number(value), label=randomTip?'Random tip':'Number tip';
+  if(guessMode){amount=guessAmount;label=guessLabel}
+  if(regexTip){amount=matched.count*matched.rule.perMatch;label='Regex tip ('+matched.count+' × '+matched.rule.perMatch+')'}
+  if(randomTip){
+   const {min,max}=botStatus.random;
+   if(!Number.isSafeInteger(min)||!Number.isSafeInteger(max)||min<1||max<min){status('Check random tip range');return}
+   amount=min+Math.floor(Math.random()*(max-min+1));
+  }
+  const allowed=()=>settingsReady&&!settingsError&&enabled()&&Number.isSafeInteger(amount)&&(!randomTip||(amount>=botStatus.random.min&&amount<=botStatus.random.max))&&isWithinLimit(amount)&&isWithinMaxTip(amount)&&isWithinRate(amount);
+  if(!allowed()){status('Tip outside limits · nothing sent');return}
+  if(botStatus.confirmTips!==false&&!confirm(label+' requested by PM. Check that the message is new.\nSend '+amount+' tokens to '+broadcasterUsername+'?')){status('Cancelled · listening');return}
+  if(active()!==list||!row.isConnected||body.innerText.trim().replace(/\u00a0/g," ")!==value||!allowed()){status('PM or settings changed · nothing sent');return}
+  if(typeof window.$?.post!=='function'||typeof window.$?.cookie!=='function'||!$.cookie('csrftoken')){status('Tip service unavailable · nothing sent');return}
+  busy=true;status('Submitting');
+  try{
+   tip(broadcasterUsername,amount).done(result=>{
+    if(result?.success===false||result?.error){status('Tip rejected');return}
+    botStatus.currentlyTipped+=amount;recordTip(amount);dispatchState();status('Submitted · check balance')
+   }).fail(()=>status('Check balance before retrying')).always(()=>busy=false)
+  }catch{busy=false;status('Check balance before retrying')}
+ }
+ function refresh(){
+  const next=active();
+  if(list===next)return;
+  observer?.disconnect();list=next;botStatus.initialized=!!list;
+  if(!list){status('Open room PM');return}
+  readyAt=Date.now()+1800;
+  list.querySelectorAll('.message-row').forEach(row=>seen.add(row));
+  status('Loading PM');
+  const current=list;
+  setTimeout(()=>{if(current===list)status('Listening · PM numbers, tip random, regex, guess game')},1850);
+  observer=new MutationObserver(records=>{
+   const rows=list.querySelectorAll('.message-row'),last=rows[rows.length-1];
+   if(last&&records.some(rec=>[...rec.addedNodes].some(node=>node===last||node.contains(last)||last.contains(node))))candidate(last)
+  });
+  observer.observe(list,{childList:true,subtree:true})
+ }
+ refresh();setInterval(()=>{refresh();status()},400);document.addEventListener('visibilitychange',refresh)
         })();
-        
     }
 });

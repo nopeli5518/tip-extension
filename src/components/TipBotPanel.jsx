@@ -1,14 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 
 const emptySettings = {
+  confirmTips: true,
   numberTipEnabled: true,
-  maxTip: -1,
-  limit: -1,
-  rateLimit: -1,
+  maxTip: 0,
+  limit: 0,
+  rateLimit: 0,
   random: { enabled: false, min: 1, max: 100 },
   guessGame: { enabled: false, target: 0, guesses: 0 },
-  regexTip: { enabled: false, pattern: '', perMatch: 1 },
-  buy: { enabled: false, limit: -1, minPackage: -1, maxPackage: -1 },
+  regexTip: { enabled: false, pattern: '', perMatch: 1, rules: [] },
+  buy: { enabled: false, limit: 0, minPackage: -1, maxPackage: -1 },
 };
 
 function send(type, payload = undefined, extra = {}) {
@@ -22,6 +23,8 @@ function asField(value) {
 function normalizeStatus(status) {
   const settings = status?.settings || emptySettings;
   return {
+    settingsReady: !!status?.settingsReady,
+    settingsError: !!status?.settingsError,
     settings: {
       ...emptySettings,
       ...settings,
@@ -43,6 +46,7 @@ function normalizeStatus(status) {
 
 function toDraft(settings) {
   return {
+    confirmTips: settings.confirmTips !== false,
     numberTipEnabled: settings.numberTipEnabled !== false,
     maxTip: asField(settings.maxTip),
     limit: asField(settings.limit),
@@ -58,8 +62,9 @@ function toDraft(settings) {
     },
     regexTip: {
       enabled: !!settings.regexTip.enabled,
-      pattern: settings.regexTip.pattern || '',
-      perMatch: asField(settings.regexTip.perMatch),
+      pattern: '',
+      perMatch: 1,
+      rules: (settings.regexTip.rules || []).map(rule => ({ ...rule, perMatch: asField(rule.perMatch) })),
     },
     buy: {
       enabled: !!settings.buy.enabled,
@@ -119,6 +124,10 @@ export default function TipBotPanel() {
   const [open, setOpen] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const revision = useRef(0);
+  const inFlight = useRef(false);
 
   useEffect(() => {
     function onMessage(event) {
@@ -128,25 +137,79 @@ export default function TipBotPanel() {
       if (!dirty) setDraft(toDraft(nextStatus.settings));
     }
 
+    function onKeyDown(event) {
+      if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+      const target = event.target;
+      if (!target?.matches?.('textarea,input[type=text],input:not([type]),[contenteditable=true],[contenteditable=""],[contenteditable=plaintext-only]')) return;
+      const value = target.isContentEditable ? target.textContent : target.value;
+      if (!/^update\s+limits$/i.test(value?.trim())) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (target.isContentEditable) target.textContent = '';
+      else {
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value')?.set;
+        if (setter) setter.call(target, ''); else target.value = '';
+      }
+      target.dispatchEvent(new Event('input', {bubbles:true}));
+      setOpen(true);
+      setCollapsed(false);
+      requestAnimationFrame(() => {
+        const field = document.querySelector('tip-bot-panel')?.shadowRoot?.querySelector('input');
+        field?.focus(); field?.select();
+      });
+    }
+
     function onToggle() {
       setOpen((value) => !value);
     }
 
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('message', onMessage);
     window.addEventListener('tip-bot-ui:toggle', onToggle);
     send('state:request');
 
     return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('message', onMessage);
       window.removeEventListener('tip-bot-ui:toggle', onToggle);
     };
   }, [dirty]);
 
   const update = (updater) => {
+    if (!status.settingsReady) return;
+    revision.current++;
+    setSaveError('');
     setDraft((current) => (typeof updater === 'function' ? updater(current) : updater));
     setDirty(true);
     setSaved(false);
   };
+
+  async function save() {
+    if (inFlight.current || !status.settingsReady) return;
+    const rev = revision.current;
+    inFlight.current = true;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await globalThis.tipBotSettingsStore.save(draft);
+      if (revision.current === rev) { setDirty(false); setSaved(true); }
+    } catch (error) {
+      setSaveError(String(error.message || error));
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!dirty || !status.settingsReady || saving || saveError) return;
+    const timer = setTimeout(() => {
+      try { globalThis.tipBotSettingsStore.normalize(draft, true); }
+      catch (error) { setSaveError(String(error.message || error)); return; }
+      save();
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [draft, dirty, status.settingsReady, saving]);
 
   const statusLine = useMemo(() => {
     const parts = [
@@ -166,7 +229,7 @@ export default function TipBotPanel() {
       <div className="flex items-center justify-between border-b border-white/10 bg-white/[0.04] px-4 py-3">
         <div>
           <div className="text-base font-semibold tracking-tight">Tip Bot</div>
-          <div className="text-xs text-slate-400">WXT · React · Tailwind</div>
+          <div className="text-xs text-slate-400">1.2.9 · Saved regex rules</div>
         </div>
         <div className="flex gap-2">
           <button className="rounded-lg bg-white/10 px-2 py-1 text-slate-300 hover:bg-white/15" onClick={() => setCollapsed((value) => !value)}>
@@ -182,12 +245,14 @@ export default function TipBotPanel() {
         <div className="max-h-[calc(100vh-120px)] space-y-3 overflow-y-auto p-4">
           <div className="rounded-2xl border border-cyan-400/20 bg-cyan-400/10 p-3 text-xs text-cyan-100">{statusLine}</div>
 
+          {(saveError || status.settingsError) && <p className="text-xs text-rose-300">{saveError || 'Settings unavailable; tipping blocked. Reload the page.'}</p>}
           <Section title="Tipping">
+            <Toggle label="Confirm before tipping (resets on reload)" checked={draft.confirmTips} onChange={value => update(d => ({...d, confirmTips:value}))} />
             <Toggle label="Number tips" checked={draft.numberTipEnabled} onChange={(value) => update((d) => ({ ...d, numberTipEnabled: value }))} />
             <Field label="Max tip" value={draft.maxTip} onChange={(value) => update((d) => ({ ...d, maxTip: value }))} />
             <Field label="Limit" value={draft.limit} onChange={(value) => update((d) => ({ ...d, limit: value }))} />
             <Field label="Rate / min" value={draft.rateLimit} onChange={(value) => update((d) => ({ ...d, rateLimit: value }))} />
-            <p className="text-xs text-slate-500">Use -1 for unlimited.</p>
+            <p className="text-xs text-slate-500">Use 0 to block tips; -1 for unlimited. Settings auto-save after edits.</p>
           </Section>
 
           <Section title="Games">
@@ -198,21 +263,23 @@ export default function TipBotPanel() {
             </div>
             <Toggle label="Guess game" checked={draft.guessGame.enabled} onChange={(value) => update((d) => ({ ...d, guessGame: { ...d.guessGame, enabled: value } }))} />
             <Field label="Target" value={draft.guessGame.target} onChange={(value) => update((d) => ({ ...d, guessGame: { ...d.guessGame, target: value } }))} />
-            <p className="text-xs text-slate-500">Hints rotate text/emoji variants; exact guesses tip double and reset.</p>
+            <p className="text-xs text-slate-500">Number PMs become guesses. Hints reply in the PM; exact guesses tip double. Limits apply.</p>
           </Section>
 
-          <Section title="Regex">
-            <Toggle label="Regex tipping" checked={draft.regexTip.enabled} onChange={(value) => update((d) => ({ ...d, regexTip: { ...d.regexTip, enabled: value } }))} />
-            <label className="block text-slate-300">
-              <span className="mb-1 block">Pattern</span>
-              <input
-                value={draft.regexTip.pattern}
-                onChange={(event) => update((d) => ({ ...d, regexTip: { ...d.regexTip, pattern: event.target.value } }))}
-                placeholder="."
-                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-2 py-1 text-slate-100 outline-none ring-cyan-400/40 transition focus:ring-2"
-              />
-            </label>
-            <Field label="Tk / match" value={draft.regexTip.perMatch} onChange={(value) => update((d) => ({ ...d, regexTip: { ...d.regexTip, perMatch: value } }))} />
+          <Section title="Regular expressions">
+            <Toggle label="Regex tipping" checked={draft.regexTip.enabled} onChange={enabled => update(d => ({...d, regexTip:{...d.regexTip, enabled}}))} />
+            <p className="tb-rule-hint">Private messages only. First matching enabled rule wins.</p>
+            {draft.regexTip.rules.map((rule, index) => {
+              const changeRule = patch => update(d => ({...d, regexTip:{...d.regexTip, rules:d.regexTip.rules.map((r,j) => j === index ? {...r,...patch} : r)}}));
+              return <div className="tb-rule" key={index}>
+                <div className="tb-rule-head"><strong>Rule {index+1}</strong><button type="button" className="tb-remove" aria-label={`Remove rule ${index+1}`} onClick={() => update(d => ({...d,regexTip:{...d.regexTip,rules:d.regexTip.rules.filter((_,j) => j !== index)}}))}>Remove</button></div>
+                <Toggle label="Enabled" checked={rule.enabled} onChange={enabled => changeRule({enabled})} />
+                <label className="tb-field">Pattern<input value={rule.pattern} onChange={e => changeRule({pattern:e.target.value})} placeholder="Enter a regular expression" spellCheck={false} autoComplete="off" /></label>
+                <Field label="Tokens / match" value={rule.perMatch} onChange={perMatch => changeRule({perMatch})} />
+                <Toggle label="Ignore case" checked={rule.ignoreCase} onChange={ignoreCase => changeRule({ignoreCase})} />
+              </div>;
+            })}
+            <button type="button" className="tb-add" onClick={() => update(d => ({...d, regexTip:{...d.regexTip,rules:[...d.regexTip.rules,{pattern:'',perMatch:'1',enabled:false,ignoreCase:true}]}}))}>+ Add regular expression</button>
           </Section>
 
           <Section title="Buying">
@@ -248,15 +315,10 @@ export default function TipBotPanel() {
           <div className="sticky bottom-0 grid grid-cols-2 gap-2 bg-slate-950/95 pt-2">
             <button
               className="rounded-2xl bg-cyan-400 px-4 py-3 font-semibold text-slate-950 shadow-lg shadow-cyan-950/40 hover:bg-cyan-300 disabled:opacity-60"
-              disabled={!dirty && !saved}
-              onClick={() => {
-                send('settings:update', draft);
-                setDirty(false);
-                setSaved(true);
-                setTimeout(() => setSaved(false), 1200);
-              }}
+              disabled={!status.settingsReady || saving || !dirty}
+              onClick={save}
             >
-              {saved ? 'Saved ✓' : dirty ? 'Apply' : 'Saved'}
+              {!status.settingsReady ? 'Loading…' : saving ? 'Saving…' : saveError ? 'Retry save' : dirty ? 'Save now' : saved ? 'Saved ✓' : 'Settings saved'}
             </button>
             <button className="rounded-2xl bg-rose-500 px-4 py-3 font-semibold text-white hover:bg-rose-400" onClick={() => send('repeat:stop')}>
               Stop repeat

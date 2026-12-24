@@ -4,6 +4,7 @@ import { browser } from 'wxt/browser';
 import { createShadowRootUi } from 'wxt/utils/content-script-ui/shadow-root';
 import TipBotPanel from '../components/TipBotPanel.jsx';
 import './tipbot.css';
+import '../components/settings-store.js';
 
 export default defineContentScript({
   matches: ['https://chaturbate.com/*'],
