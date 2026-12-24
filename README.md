@@ -133,3 +133,21 @@ limits. The page/extension message bridge is not an authentication boundary.
 
 Run `npm test` for offline storage tests and `npm run build` to compile.
 PM tipping has been used on the live site. No token purchases were made.
+
+## Disclaimer
+
+By using TipBot you accept the following:
+
+- **Use at your own risk.** TipBot is provided as is, with no guarantees. You
+  are responsible for every tip it sends from your account. Tokens that have
+  been tipped can't be got back.
+- **The limits and the confirmation pop-up are safety aids, not guarantees.**
+  A bug, a change to the website or something unexpected could make them fail,
+  and TipBot could then tip more than you set. If that happens, the loss is
+  yours. There is no refund or compensation from TipBot or its developers. Only
+  use TipBot with an amount of tokens you can afford to lose, and keep an eye
+  on your balance.
+- TipBot is an independent tool. It is **not affiliated with or endorsed by
+  Chaturbate**. Check that the site's rules allow you to use it.
+- **Install only one copy of TipBot.** If two copies are on in Chrome at the
+  same time, both react to the same message, and every tip is sent twice.
